@@ -99,22 +99,24 @@ The following settings control the wrapper.
 
 ## Updates and verification
 
+Use `thebtf/telegram-files-proxy:latest` for Watchtower or the upstream version
+tag (for example, `thebtf/telegram-files-proxy:10.5`) to follow a specific Bot API release.
+
 [GitHub Actions](https://github.com/thebtf/telegram-files-proxy/actions/workflows/build.yml)
-checks the [official Bot API version](https://github.com/tdlib/telegram-bot-api/blob/master/CMakeLists.txt)
-and the [aiogram image](https://hub.docker.com/r/aiogram/telegram-bot-api/tags)
-every six hours, on pushes to main and on manual runs. When Telegram releases
-first, publication waits for a matching aiogram binary. A changed base digest
-triggers a pinned linux/amd64 build and offline integration tests. A failed
-candidate leaves the previous `latest` available for clients such as Watchtower.
+checks the [official Telegram version](https://github.com/tdlib/telegram-bot-api/blob/master/CMakeLists.txt)
+and the published Docker Hub digest at 06:23 and 18:23 UTC. If those and the
+image source files are unchanged, the check ends before pulling layers,
+building, testing or signing in to Docker Hub. The [published branch](https://github.com/thebtf/telegram-files-proxy/blob/published/build.json)
+records each release and refreshes its verification date after 35 quiet days.
 
-The [published branch](https://github.com/thebtf/telegram-files-proxy/blob/published/build.json)
-records the last successful check, including the tested base and the actual
-Docker Hub digest. If the base only changed build metadata, the workflow keeps
-the existing release when the binary, entrypoints, installed package versions,
-image settings and source revision match. It rechecks the build after 30 days
-even if upstream is idle. A manual run with **force** republishes after tests.
+A new Telegram version waits for the corresponding
+[aiogram tag](https://hub.docker.com/r/aiogram/telegram-bot-api/tags).
+The workflow pins that tag by digest, checks the actual binary version and
+tests the linux/amd64 image before publishing. Changes to the Dockerfile,
+entrypoint or Docker build exclusions also trigger a check. To pick up
+changes under an existing upstream version, run the workflow with **force**.
 
-Each release has a moving `bot-api-<version>` tag and a unique
+Each release also has a `bot-api-<version>` alias and a unique
 `bot-api-<version>-<run-id>-<attempt>` tag in
 [Docker Hub](https://hub.docker.com/r/thebtf/telegram-files-proxy/tags).
 Pin a unique tag or digest to stay on a specific build. Back up the data

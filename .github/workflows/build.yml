@@ -3,15 +3,13 @@ name: Track Bot API and publish
 on:
   push:
     branches: [main]
-    paths: [Dockerfile, wrapper-entrypoint.sh]
-  pull_request_target:
-    branches: [main]
-    types: [opened, synchronize, reopened]
-    paths: [.github/upstream/Dockerfile]
+    paths: [Dockerfile, wrapper-entrypoint.sh, .dockerignore]
+  schedule:
+    - cron: '23 6,18 * * *'
   workflow_dispatch:
     inputs:
       force:
-        description: Publish even if the runtime is unchanged
+        description: Rebuild and publish the current Bot API version
         type: boolean
         default: false
 
@@ -20,66 +18,71 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: write # Publish release tags and verification records outside main.
 
 env:
   BASE: aiogram/telegram-bot-api
   IMAGE: thebtf/telegram-files-proxy
 
 jobs:
-  build:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.user.login == 'dependabot[bot]' &&
-       github.event.pull_request.head.repo.full_name == github.repository))
+  release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
         shell: bash
     steps:
-      # Never check out PR code. Only the version number may come from Dependabot.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Resolve and validate the Bot API version
+      - name: Check versions and wrapper source without pulling images
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORCE: ${{ inputs.force || false }}
         run: |
-          file=.github/upstream/Dockerfile
-          ref=HEAD
-          if [[ -n "$PR" ]]; then
-            git fetch origin "refs/pull/$PR/head"
-            [[ "$(git rev-parse FETCH_HEAD)" == "$HEAD_SHA" ]]
-            [[ "$(git diff --name-only "HEAD...$HEAD_SHA")" == "$file" ]]
-            [[ "$(git ls-tree "$HEAD_SHA" "$file" | cut -d' ' -f1)" == 100644 ]]
-            ref=$HEAD_SHA
-          fi
-          version=$(git show "$ref:$file" | sed -nE 's|^FROM aiogram/telegram-bot-api:([0-9.]+)$|\1|p')
-          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]
-          diff -u <(echo "FROM $BASE:$version") <(git show "$ref:$file")
-          official=$(gh api repos/tdlib/telegram-bot-api/contents/CMakeLists.txt \
+          version=$(gh api repos/tdlib/telegram-bot-api/contents/CMakeLists.txt \
             -H 'Accept: application/vnd.github.raw+json' |
             sed -nE 's/^project\(TelegramBotApi VERSION ([0-9.]+) .*/\1/p')
-          [[ "$version" == "$official" ]] || { echo "::error::Telegram reports $official, candidate is $version"; exit 1; }
-          base=$(docker buildx imagetools inspect "$BASE:$version" --format '{{.Manifest.Digest}}')
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          latest=$(curl -fsSL --retry 3 "https://hub.docker.com/v2/repositories/$IMAGE/tags/latest" | jq -er .digest)
+          [[ "$latest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Telegram $version, Docker Hub latest $latest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          state="$RUNNER_TEMP/published.json"
+          git show origin/published:build.json > "$state"
+          source=$(jq -er .source "$state")
+          [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$FORCE" != true ]] &&
+             jq -e --arg version "$version" --arg latest "$latest" \
+               '.version == $version and .latest == $latest' "$state" &&
+             git diff --quiet "$source" "$GITHUB_SHA" -- Dockerfile wrapper-entrypoint.sh .dockerignore; then
+            echo "Version and wrapper unchanged. No build." | tee -a "$GITHUB_STEP_SUMMARY"
+            # Keep a verification record during long gaps between Telegram releases.
+            if jq -e 'now - .checked_at >= 35*86400' "$state"; then
+              echo "record=true" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          # aiogram also rebuilds without changing its version. Resolve only on demand.
+          status=$(curl -sSL --retry 3 -o "$RUNNER_TEMP/base.json" -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/$BASE/tags/$version")
+          if [[ "$status" == 404 ]]; then
+            echo "Waiting for $BASE:$version on Docker Hub." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$status" == 200 ]]
+          base=$(jq -er .digest "$RUNNER_TEMP/base.json")
           [[ "$base" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "Bot API $version, aiogram $base" | tee -a "$GITHUB_STEP_SUMMARY"
-          {
-            echo "VERSION=$version"
-            echo "BASE_DIGEST=$base"
-          } >> "$GITHUB_ENV"
+          echo "BASE_DIGEST=$base" >> "$GITHUB_ENV"
+          echo "build=true" >> "$GITHUB_OUTPUT"
 
       - name: Build and test the resolved linux/amd64 image
-        id: candidate
-        env:
-          FORCE: ${{ inputs.force || false }}
+        if: steps.check.outputs.build == 'true'
         run: |
           docker build --pull --platform linux/amd64 --provenance=false \
             --build-arg "BASE_IMAGE=$BASE@$BASE_DIGEST" \
@@ -92,29 +95,14 @@ jobs:
           [[ "$actual" == "Bot API $VERSION" ]] || { echo "::error::Unexpected binary: $actual"; exit 1; }
           sh test.sh candidate
 
-          fingerprint=$({
-            docker image inspect candidate --format '{{json .Config}}' | jq -Sc 'del(.Labels)'
-            docker run --rm --network none --entrypoint sh candidate -ec '
-              sha256sum /usr/local/bin/telegram-bot-api /docker-entrypoint.sh /wrapper-entrypoint.sh
-              apk info -v | sort'
-          } | sha256sum | cut -d' ' -f1)
-          echo "FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
-          latest=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')
-          if [[ "$FORCE" != true ]] && git show origin/published:build.json |
-            jq -e --arg fp "$fingerprint" --arg latest "$latest" --arg version "$VERSION" \
-              '.fingerprint == $fp and .latest == $latest and .version == $version'; then
-            echo "Runtime unchanged. Keeping latest." | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: steps.check.outputs.build == 'true'
         with:
           username: thebtf
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Publish the tested image and verify latest
-        if: steps.candidate.outputs.publish == 'true'
+      - name: Publish the tested image and verify both public tags
+        if: steps.check.outputs.build == 'true'
         run: |
           [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]]
           tag="bot-api-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -127,28 +115,19 @@ jobs:
           for target in "$VERSION" latest; do
             [[ "$(docker buildx imagetools inspect "$IMAGE:$target" --format '{{.Manifest.Digest}}')" == "$digest" ]]
           done
-          echo "LATEST=$digest" >> "$GITHUB_ENV"
           echo "Published $IMAGE:$tag, $VERSION and latest at $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -n --arg digest "$digest" '{version: env.VERSION, source: env.GITHUB_SHA,
+            base: env.BASE_DIGEST, latest: $digest, run: env.GITHUB_RUN_ID}' > "$RUNNER_TEMP/published.json"
+          if ! git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            git push origin "$GITHUB_SHA:refs/tags/v$VERSION"
+          fi
 
-      - name: Record the published digest outside main
-        if: steps.candidate.outputs.publish == 'true'
+      - name: Record the verified release outside main
+        if: steps.check.outputs.build == 'true' || steps.check.outputs.record == 'true'
         run: |
           git switch -c published origin/published
-          jq -n '{version: env.VERSION, source: env.GITHUB_SHA, base: env.BASE_DIGEST,
-            fingerprint: env.FINGERPRINT, latest: env.LATEST, checked_at: (now | floor),
-            run: env.GITHUB_RUN_ID}' > build.json
+          jq '.checked_at = (now | floor)' "$RUNNER_TEMP/published.json" > build.json
           git add build.json
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "Publish Bot API $VERSION from $BASE_DIGEST"
+            commit -m "Verify Bot API $VERSION on Docker Hub"
           git push origin HEAD:refs/heads/published
-
-      - name: Accept the tested upstream version
-        if: github.event_name == 'pull_request_target'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" \
-            -f sha="$HEAD_SHA" -f merge_method=squash -f commit_title="Track Telegram Bot API $VERSION" \
-            | jq -e '.merged == true'
