@@ -24,24 +24,22 @@ validate_cidr() {
 # --- 1. Remap user to match host PUID/PGID ---
 PUID="${PUID:-1026}"
 PGID="${PGID:-100}"
-CURRENT_UID=$(id -u telegram-bot-api 2>/dev/null || echo "101")
-if [ "$CURRENT_UID" != "$PUID" ]; then
-    echo "telegram-files-proxy: remapping telegram-bot-api UID=$CURRENT_UID->$PUID GID->$PGID"
-    groupmod -g "$PGID" telegram-bot-api 2>/dev/null || true
-    usermod -u "$PUID" -g "$PGID" telegram-bot-api 2>/dev/null || true
-    mkdir -p /tmp/telegram-bot-api
-    chown -R telegram-bot-api:telegram-bot-api /var/lib/telegram-bot-api /tmp/telegram-bot-api 2>/dev/null || true
+# aiogram selects the group by name. Alpine already assigns GID 100 to users.
+if [ "$(id -g telegram-bot-api)" != "$PGID" ]; then
+    groupmod -o -g "$PGID" telegram-bot-api
 fi
+if [ "$(id -u telegram-bot-api)" != "$PUID" ]; then
+    usermod -u "$PUID" telegram-bot-api
+fi
+mkdir -p "$TELEGRAM_WORK_DIR" "$TELEGRAM_TEMP_DIR"
+chown telegram-bot-api:telegram-bot-api "$TELEGRAM_WORK_DIR" "$TELEGRAM_TEMP_DIR"
 
 # --- 2. Normalize boolean env vars for base image compatibility ---
 # Base image uses append_flag_from_env (non-empty = enabled), so
 # false/0/no/off must become empty to actually disable features.
-for var in TELEGRAM_STAT; do
-    val=$(printenv "$var" 2>/dev/null || true)
-    case "$val" in
-        false|0|no|off) unset "$var" ;;
-    esac
-done
+case "${TELEGRAM_STAT:-}" in
+    false|0|no|off) unset TELEGRAM_STAT ;;
+esac
 
 # --- 3. Determine proxy mode from user's TELEGRAM_LOCAL ---
 USER_LOCAL="${TELEGRAM_LOCAL:-true}"
@@ -102,16 +100,25 @@ if ! validate_port "$ORIGINAL_PORT"; then
     echo "ERROR: Invalid TELEGRAM_HTTP_PORT value: '$ORIGINAL_PORT'" >&2
     exit 1
 fi
+LISTEN="$ORIGINAL_PORT"
+if [ -n "${TELEGRAM_HTTP_IP_ADDRESS:-}" ]; then
+    LISTEN="${TELEGRAM_HTTP_IP_ADDRESS}:$ORIGINAL_PORT"
+fi
+export TELEGRAM_HTTP_IP_ADDRESS=127.0.0.1
 export TELEGRAM_HTTP_PORT=8083
+if [ "$ORIGINAL_PORT" -eq 8083 ]; then
+    export TELEGRAM_HTTP_PORT=8081
+fi
+WORK_DIR=${TELEGRAM_WORK_DIR%/}
 
 # --- 8. Generate complete nginx.conf ---
 # Write the entire nginx.conf to avoid Alpine include-path differences.
 # Different Alpine versions use conf.d vs http.d at different nesting levels,
 # so we bypass includes entirely and write a self-contained config.
-mkdir -p /var/log/nginx /run/nginx /var/lib/telegram-bot-api/.nginx_temp
-chown telegram-bot-api:telegram-bot-api /var/lib/telegram-bot-api/.nginx_temp
+mkdir -p /var/log/nginx /run/nginx "$WORK_DIR/.nginx_temp"
+chown telegram-bot-api:telegram-bot-api "$WORK_DIR/.nginx_temp"
 cat > /etc/nginx/nginx.conf << NGINX_EOF
-user telegram-bot-api;
+user telegram-bot-api telegram-bot-api;
 worker_processes auto;
 error_log /var/log/nginx/error.log warn;
 pid /run/nginx/nginx.pid;
@@ -123,15 +130,19 @@ events {
 http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
+    access_log off;
 
     # Temp paths on mounted volume (not container overlay fs)
     # Dot-prefix directory is blocked by nginx location ~ /\. rule
-    client_body_temp_path /var/lib/telegram-bot-api/.nginx_temp/client_body;
-    proxy_temp_path /var/lib/telegram-bot-api/.nginx_temp/proxy;
+    client_body_temp_path ${WORK_DIR}/.nginx_temp/client_body;
+    proxy_temp_path ${WORK_DIR}/.nginx_temp/proxy;
 
     server {
-        listen ${ORIGINAL_PORT};
+        listen ${LISTEN};
         server_name _;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header Accept-Encoding "";
 
         client_max_body_size ${CLIENT_MAX_BODY_SIZE:-20m};
         client_body_buffer_size 16m;
@@ -155,43 +166,34 @@ http {
             return 404;
         }
 
-        # --- API calls: proxy with path rewriting ---
-        location ~ ^/bot {
-            proxy_pass http://127.0.0.1:8083;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
-
-            # Disable upstream compression so sub_filter works
-            proxy_set_header Accept-Encoding "";
-
-            # Rewrite getFile response: strip absolute path prefix
-            # "/var/lib/telegram-bot-api/TOKEN/path" -> "TOKEN/path"
-            # Bot library constructs: /file/bot{TOKEN}/{TOKEN}/{path}
-            # Regex captures {TOKEN}/{path}, alias maps to disk path
+        # Never rewrite text in getUpdates, including nested rich messages.
+        location ~* ^/bot[^/]+/(?:test/)?getfile/?\$ {
+            proxy_pass http://127.0.0.1:${TELEGRAM_HTTP_PORT};
             sub_filter_types application/json;
-            sub_filter '"/var/lib/telegram-bot-api/' '"';
-            sub_filter_once off;
+            sub_filter '"${WORK_DIR}/' '"';
         }
 
-        # --- File downloads: zero-copy sendfile + IP whitelist ---
-        location ~ ^/file/bot[^/]+/(.+)\$ {${ALLOW_BLOCK}
+        # Match the bot's own directory, including TDLib's colon fallback
+        # on filesystems that require "~", and the test DC suffix.
+        location ~ ^/file/bot([0-9]+):([A-Za-z0-9_-]+)/(?:test/)?(\1[:~]\2(?:[:~]T)?/[^/]+/.+)\$ {${ALLOW_BLOCK}
             deny all;
-
-            alias /var/lib/telegram-bot-api/\$1;
+            disable_symlinks on;
+            alias ${WORK_DIR}/\$3;
+        }
+        location /file/ {
+            return 404;
         }
 
         # --- Fallback: proxy everything else to bot-api ---
         location / {
-            proxy_pass http://127.0.0.1:8083;
-            proxy_set_header Host \$host;
-            proxy_set_header X-Real-IP \$remote_addr;
+            proxy_pass http://127.0.0.1:${TELEGRAM_HTTP_PORT};
         }
     }
 }
 NGINX_EOF
 
 # --- 9. Validate and start nginx ---
-echo "telegram-files-proxy: nginx on :${ORIGINAL_PORT} -> bot-api on :8083"
+echo "telegram-files-proxy: nginx on ${LISTEN} -> bot-api on 127.0.0.1:${TELEGRAM_HTTP_PORT}"
 echo "telegram-files-proxy: file downloads allowed for: ${ALLOWED_IPS:-NONE}"
 nginx -t 2>&1 || { echo "ERROR: nginx config validation failed" >&2; exit 1; }
 nginx 2>&1 || { echo "ERROR: nginx failed to start" >&2; exit 1; }

@@ -1,10 +1,10 @@
-FROM aiogram/telegram-bot-api:latest
+ARG BASE_IMAGE=aiogram/telegram-bot-api:latest
+FROM ${BASE_IMAGE}
 
 # Install nginx (Alpine-based image)
 RUN apk add --no-cache nginx shadow
 
-COPY wrapper-entrypoint.sh /wrapper-entrypoint.sh
-RUN chmod +x /wrapper-entrypoint.sh
+COPY --chmod=755 wrapper-entrypoint.sh /wrapper-entrypoint.sh
 
 ENV ALLOWED_IPS=""
 ENV PUID=1026
