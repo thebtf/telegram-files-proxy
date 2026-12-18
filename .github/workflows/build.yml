@@ -1,32 +1,144 @@
-name: Build and Push
+name: Track Bot API and publish
 
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if the image is unchanged
+        type: boolean
+        default: false
+
+concurrency:
+  group: docker-hub-latest
+  cancel-in-progress: false
+
+permissions:
+  contents: write # Record completed builds on the published branch.
+
+env:
+  BASE: aiogram/telegram-bot-api
+  IMAGE: thebtf/telegram-files-proxy
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Compare Telegram, Docker Hub and last successful check
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          version=$(gh api repos/tdlib/telegram-bot-api/contents/CMakeLists.txt \
+            -H 'Accept: application/vnd.github.raw+json' |
+            sed -nE 's/^project\(TelegramBotApi VERSION ([0-9.]+) .*/\1/p')
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          base=$(docker buildx imagetools inspect "$BASE:latest" --format '{{.Manifest.Digest}}')
+          latest=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')
+          [[ "$base" =~ ^sha256:[0-9a-f]{64}$ && "$latest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Telegram $version, aiogram $base, published $latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "VERSION=$version"
+            echo "BASE_DIGEST=$base"
+            echo "LATEST=$latest"
+          } >> "$GITHUB_ENV"
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+          state="$RUNNER_TEMP/published.json"
+          echo '{}' > "$state"
+          if [[ -n "$(git ls-remote --heads origin published)" ]]; then
+            git fetch --depth=1 origin refs/heads/published:refs/remotes/origin/published
+            git show origin/published:build.json > "$state"
+          fi
+          if [[ "$FORCE" != true ]] && jq -e --arg base "$base" --arg latest "$latest" \
+            --arg version "$version" --arg sha "$GITHUB_SHA" '
+              .base == $base and .latest == $latest and .version == $version
+              and .source == $sha and (now - .checked_at < 30*86400)' "$state"; then
+            echo "Already current. No rebuild." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and test the resolved linux/amd64 image
+        id: candidate
+        if: steps.check.outputs.build == 'true'
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          docker build --pull --platform linux/amd64 --provenance=false \
+            --build-arg "BASE_IMAGE=$BASE@$BASE_DIGEST" \
+            --label "org.opencontainers.image.base.name=$BASE:latest" \
+            --label "org.opencontainers.image.base.digest=$BASE_DIGEST" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" -t candidate .
+          actual=$(docker run --rm --network none --entrypoint telegram-bot-api candidate --version 2>&1)
+          if [[ "$actual" != "Bot API $VERSION" ]]; then
+            echo "::warning::Telegram is at $VERSION. aiogram reports $actual. Will retry on the next check."
+            exit 0
+          fi
+          sh test.sh candidate
+
+          # aiogram rebuilds daily. A new timestamp alone should not restart Watchtower clients.
+          fingerprint=$({
+            docker image inspect candidate --format '{{json .Config}}' | jq -Sc 'del(.Labels)'
+            docker run --rm --network none --entrypoint sh candidate -ec '
+              sha256sum /usr/local/bin/telegram-bot-api /docker-entrypoint.sh /wrapper-entrypoint.sh
+              apk info -v | sort'
+          } | sha256sum | cut -d' ' -f1)
+          echo "FINGERPRINT=$fingerprint" >> "$GITHUB_ENV"
+          if [[ "$FORCE" != true ]] && jq -e --arg fp "$fingerprint" --arg latest "$LATEST" \
+            --arg sha "$GITHUB_SHA" '.fingerprint == $fp and .source == $sha and .latest == $latest' \
+            "$RUNNER_TEMP/published.json"; then
+            echo "Runtime unchanged. Keeping latest." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tested=true" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: steps.candidate.outputs.publish == 'true'
         with:
           username: thebtf
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64
-          tags: |
-            thebtf/telegram-files-proxy:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Publish the tested image and verify latest
+        if: steps.candidate.outputs.publish == 'true'
+        run: |
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]]
+          tag="bot-api-$VERSION-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for target in "$tag" "bot-api-$VERSION" latest; do
+            docker tag candidate "$IMAGE:$target"
+            docker push "$IMAGE:$target"
+          done
+          digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{.Manifest.Digest}}')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{.Manifest.Digest}}')" == "$digest" ]]
+          echo "LATEST=$digest" >> "$GITHUB_ENV"
+          echo "Published $IMAGE:$tag and latest at $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record successful check outside main
+        if: steps.candidate.outputs.tested == 'true'
+        run: |
+          if git rev-parse --verify --quiet origin/published; then
+            git switch -c published origin/published
+          else
+            git switch --orphan published
+          fi
+          jq -n '{version: env.VERSION, source: env.GITHUB_SHA, base: env.BASE_DIGEST,
+            fingerprint: env.FINGERPRINT, latest: env.LATEST, checked_at: (now | floor),
+            run: env.GITHUB_RUN_ID}' > build.json
+          git add build.json
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Verify Bot API $VERSION against $BASE_DIGEST"
+          git push origin HEAD:refs/heads/published
