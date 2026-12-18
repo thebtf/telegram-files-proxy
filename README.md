@@ -5,7 +5,9 @@ Drop-in replacement for [aiogram/telegram-bot-api](https://hub.docker.com/r/aiog
 ## Problem
 
 In local mode (`--local`), the Bot API server returns absolute file paths instead of serving files via HTTP.
-This removes the 20MB download limit but breaks remote file access — bots on other machines can't read local paths.
+Bots on other machines cannot open those paths. This is still the
+[documented behavior of the local server](https://github.com/tdlib/telegram-bot-api#usage).
+The image wraps the upstream binary without maintaining a Telegram source fork.
 
 ## Solution
 
@@ -28,10 +30,12 @@ Bot (remote) → nginx:8081 → /bot{token}/*       → bot-api:8083 (API + path
                            → /*                  → bot-api:8083 (fallback)
 ```
 
-- **API calls** (`/bot*`) are proxied with `sub_filter` to rewrite absolute paths to relative
+- **Only getFile** responses have the work directory prefix removed. Updates including
+  [rich messages](https://core.telegram.org/bots/api#richmessage) pass through unchanged.
 - **File downloads** (`/file/*`) are served directly from disk via nginx `sendfile` (zero-copy, no userspace buffering) with IP whitelist
 - **IP whitelist** restricts who can download files (deny-all by default)
-- **No file size limit** — bot-api runs in `--local` mode regardless
+- Local mode allows downloads without a size limit. Uploads through nginx are capped
+  at `20m` by default. Raise `CLIENT_MAX_BODY_SIZE` to allow larger multipart requests.
 
 ## Usage
 
@@ -63,7 +67,8 @@ docker run -d \
 
 ### Environment Variables
 
-All standard [aiogram/telegram-bot-api](https://github.com/aiogram/telegram-bot-api-docker) variables are supported, plus:
+The image passes configuration to [aiogram/telegram-bot-api](https://github.com/aiogram/telegram-bot-api).
+The following settings control the wrapper.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
@@ -82,12 +87,42 @@ All standard [aiogram/telegram-bot-api](https://github.com/aiogram/telegram-bot-
 ### Security
 
 - **Deny-all by default** for file downloads — `ALLOWED_IPS` is mandatory in proxy mode
-- API calls (`/bot*`) are unrestricted (bot token is the auth)
+- Keep the API and stats ports on a trusted network. The download allowlist does
+  not apply to Bot API calls or statistics. Stats can include bot tokens.
+- In proxy mode the backend listens on loopback. Download paths must match the
+  bot's directory. nginx also rejects symlinks.
 - `.binlog`, `.db`, `.sqlite` files are blocked
 - Hidden files (dotfiles) are blocked
 - Path traversal (`..`) is blocked
 - IP/CIDR values in `ALLOWED_IPS` are validated at startup (rejects malformed input)
 - `TELEGRAM_HTTP_PORT` is validated as integer 1-65535
+
+## Updates and verification
+
+[GitHub Actions](https://github.com/thebtf/telegram-files-proxy/actions/workflows/build.yml)
+checks the [official Bot API version](https://github.com/tdlib/telegram-bot-api/blob/master/CMakeLists.txt)
+and the [aiogram image](https://hub.docker.com/r/aiogram/telegram-bot-api/tags)
+every six hours, on pushes to main and on manual runs. When Telegram releases
+first, publication waits for a matching aiogram binary. A changed base digest
+triggers a pinned linux/amd64 build and offline integration tests. A failed
+candidate leaves the previous `latest` available for clients such as Watchtower.
+
+The [published branch](https://github.com/thebtf/telegram-files-proxy/blob/published/build.json)
+records the last successful check, including the tested base and the actual
+Docker Hub digest. If the base only changed build metadata, the workflow keeps
+the existing release when the binary, entrypoints, installed package versions,
+image settings and source revision match. It rechecks the build after 30 days
+even if upstream is idle. A manual run with **force** republishes after tests.
+
+Each release has a moving `bot-api-<version>` tag and a unique
+`bot-api-<version>-<run-id>-<attempt>` tag in
+[Docker Hub](https://hub.docker.com/r/thebtf/telegram-files-proxy/tags).
+Pin a unique tag or digest to stay on a specific build. Back up the data
+directory before a downgrade because Telegram may change its on-disk format.
+
+Run `sh test.sh` with Docker and Python 3, or pass a local image to
+`python3 test.py IMAGE`. Tests start the real server without network access.
+Successful Telegram responses for file and rich message tests use a local fixture.
 
 ## License
 
