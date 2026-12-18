@@ -1,0 +1,9 @@
+{
+  "version": "10.5",
+  "source": "cb45e9c9193d4a946d71d8926c745f300ac829df",
+  "base": "sha256:5e9bcdf9194944410fdc6b74a42b5eaa5c289370a6b2d4804e896e3d4766a221",
+  "fingerprint": "6a6d14d7ff71a3ae15a0f42b28d20f4df24ac437bba161736a3bcb15f8d8e4ec",
+  "latest": "sha256:1d2aa641f152bfc49e96e5b8284bfd61944984221a2a163fab87c3beab7770c5",
+  "checked_at": 1797554469,
+  "run": "50194469602"
+}
